@@ -1,0 +1,6 @@
+pybit
+pandas
+pandas_ta
+python-telegram-bot
+schedule
+requests
