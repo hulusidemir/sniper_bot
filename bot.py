@@ -42,27 +42,30 @@ class SniperBot:
 
             tickers = response['result']['list']
             
-            # Filter out stablecoin pairs and non-USDT pairs
+            # IMPROVEMENT: Expanded Blacklist
+            # Filter out stablecoin pairs, non-USDT pairs, and leveraged tokens if any
+            excluded_prefixes = ('USDC', 'USDE', 'DAI', 'TUSD', 'BUSD', 'FDUSD', 'USDD', 'EUR', 'GBP')
+            
             filtered_tickers = [
                 t for t in tickers 
                 if t['symbol'].endswith('USDT') 
-                and not t['symbol'].startswith(('USDC', 'USDE', 'DAI', 'TUSD', 'BUSD'))
+                and not t['symbol'].startswith(excluded_prefixes)
             ]
             
             # Sort by 24h Turnover (turnover24h is volume in quote currency i.e. USDT)
-            # Ensure turnover24h is float
             for t in filtered_tickers:
                 t['turnover24h'] = float(t.get('turnover24h', 0))
                 
             # Filter by Minimum Volume
             high_volume_tickers = [t for t in filtered_tickers if t['turnover24h'] > config.MIN_VOLUME]
             
-            # Sort by volume just for logging/debugging purposes
+            # Sort by volume
             sorted_tickers = sorted(high_volume_tickers, key=lambda x: x['turnover24h'], reverse=True)
             
-            self.active_symbols = [t['symbol'] for t in sorted_tickers]
+            # Select Top 20 (or config limit)
+            self.active_symbols = [t['symbol'] for t in sorted_tickers][:30]
             
-            logger.info(f"Updated active symbols: {len(self.active_symbols)} coins with volume > {config.MIN_VOLUME}")
+            logger.info(f"Updated active symbols: {len(self.active_symbols)} coins selected.")
             
         except Exception as e:
             logger.error(f"Exception in fetch_top_symbols: {e}")
@@ -83,7 +86,6 @@ class SniperBot:
                 return None
 
             # Data comes in [startTime, open, high, low, close, volume, turnover]
-            # Convert to DataFrame
             data = response['result']['list']
             df = pd.DataFrame(data, columns=['startTime', 'open', 'high', 'low', 'close', 'volume', 'turnover'])
             
@@ -113,7 +115,6 @@ class SniperBot:
         # ADX (14)
         adx = df.ta.adx(length=14)
         if adx is not None:
-            # Drop columns from adx that are already in df to avoid duplicates
             adx = adx.drop(columns=[c for c in adx.columns if c in df.columns], errors='ignore')
             df = pd.concat([df, adx], axis=1)
         
@@ -125,18 +126,16 @@ class SniperBot:
         else:
             df['EMA_50'] = ema
         
-        # Parabolic SAR
-        # pandas_ta psar returns two columns: PSARl_0.02_0.2 and PSARs_0.02_0.2 usually
+        # Parabolic SAR (Fix: Robust Column Handling)
         psar = df.ta.psar()
-        if psar is not None:
+        if psar is not None and not psar.empty:
+            # Drop duplicates if any
             psar = psar.drop(columns=[c for c in psar.columns if c in df.columns], errors='ignore')
             df = pd.concat([df, psar], axis=1)
-            # Combine into single SAR column for easier logic
-            # PSARl is long SAR (below price), PSARs is short SAR (above price)
-            # We can just take the non-NaN value or combine them
-            psar_cols = [c for c in df.columns if c.startswith('PSAR')]
-            if len(psar_cols) >= 2:
-                 df['SAR'] = df[psar_cols[0]].combine_first(df[psar_cols[1]])
+            
+            # Combine PSARl (Long) and PSARs (Short) into one 'SAR' column
+            # Usually column 0 is Long, Column 1 is Short. They are mutually exclusive.
+            df['SAR'] = psar.iloc[:, 0].combine_first(psar.iloc[:, 1])
         
         # Volume MA (20)
         vol = df['volume']
@@ -153,57 +152,56 @@ class SniperBot:
         # ATR (14) for Stop Loss
         df['ATR_14'] = df.ta.atr(length=14)
         
-        # TD Sequential (Bonus)
-        # Logic: 
-        # Green 9 (Buy? User said Buy): Close > Close[4] for 9 bars? 
-        # Standard Green 9 is usually Sell setup. 
-        # Standard Red 9 is usually Buy setup.
-        # I will implement the counters.
-        
+        # TD Sequential (Basic Counter)
         df['TD_UP'] = 0
         df['TD_DOWN'] = 0
         
+        # Loop optimization: Access numpy arrays for speed if needed, but for 200 items loop is fine.
+        # We start at 4 because we need lookback of 4.
+        close_prices = df['close'].values
+        td_up = [0] * len(df)
+        td_down = [0] * len(df)
+        
         for i in range(4, len(df)):
-            if df['close'].iloc[i] > df['close'].iloc[i-4]:
-                df.at[i, 'TD_UP'] = df['TD_UP'].iloc[i-1] + 1
-                df.at[i, 'TD_DOWN'] = 0
-            elif df['close'].iloc[i] < df['close'].iloc[i-4]:
-                df.at[i, 'TD_DOWN'] = df['TD_DOWN'].iloc[i-1] + 1
-                df.at[i, 'TD_UP'] = 0
+            if close_prices[i] > close_prices[i-4]:
+                td_up[i] = td_up[i-1] + 1
+                td_down[i] = 0
+            elif close_prices[i] < close_prices[i-4]:
+                td_down[i] = td_down[i-1] + 1
+                td_up[i] = 0
             else:
-                df.at[i, 'TD_UP'] = 0
-                df.at[i, 'TD_DOWN'] = 0
+                td_up[i] = 0
+                td_down[i] = 0
+                
+        df['TD_UP'] = td_up
+        df['TD_DOWN'] = td_down
                 
         return df
 
     def get_market_regime(self, symbol):
         """
         Step 1: Market Regime Detection (4H)
+        FIX: Removed Dead Zone logic.
         """
         df_4h = self.fetch_candles(symbol, config.TIMEFRAME_TREND)
         if df_4h is None or df_4h.empty:
             return None
             
         df_4h = self.calculate_indicators(df_4h)
+        last_candle = df_4h.iloc[-2] # Last closed candle
         
-        # Get latest completed candle (iloc[-1] is current forming candle, iloc[-2] is last closed)
-        # User said "Fetch 4H candles... Calculate ADX". Usually we look at the latest closed value or current.
-        # For signals, usually last closed is safer, but for regime, current might be okay.
-        # Let's use the last closed candle to be safe and stable.
-        last_candle = df_4h.iloc[-2] 
-        
-        # ADX column name in pandas_ta is usually ADX_14
         adx_val = last_candle.get('ADX_14')
         
         if adx_val is None:
             return None
             
-        if adx_val > 25:
+        # FIX: Strict Threshold. 
+        # If ADX >= 25 -> Trend
+        # If ADX < 25 -> Range (Weak trend is treated as range for safety)
+        if adx_val >= 25:
             return "TREND"
-        elif adx_val < 20:
-            return "RANGE"
         else:
-            return "NEUTRAL"
+            return "RANGE"
 
     def check_gatekeeper(self, symbol, signal_type):
         """
@@ -214,15 +212,14 @@ class SniperBot:
             oi_response = self.session.get_open_interest(
                 category="linear",
                 symbol=symbol,
-                intervalTime="15min", # Check change over last 15m?
-                limit=2 # Get last 2 data points to calc change
+                intervalTime="15min", 
+                limit=2 
             )
             
             if oi_response['retCode'] != 0:
                 return False, "OI Error"
                 
             oi_list = oi_response['result']['list']
-            # Sort by timestamp descending (newest first) just to be safe
             oi_list.sort(key=lambda x: int(x['timestamp']), reverse=True)
             
             if len(oi_list) < 2:
@@ -233,8 +230,10 @@ class SniperBot:
             
             oi_change_percent = ((current_oi - prev_oi) / prev_oi) * 100
             
-            if oi_change_percent <= 0:
-                return False, f"OI Decreasing ({oi_change_percent:.2f}%)"
+            # FIX: Relaxed Tolerance.
+            # Allow small fluctuations (-0.5%). Only significant drops are dangerous.
+            if oi_change_percent < -0.5:
+                return False, f"OI Dropping Fast ({oi_change_percent:.2f}%)"
                 
             # 2. Funding Rate
             funding_response = self.session.get_tickers(
@@ -251,7 +250,7 @@ class SniperBot:
             
             # Fetch Funding Interval
             instrument_resp = self.session.get_instruments_info(category="linear", symbol=symbol)
-            funding_interval_hours = 8 # Default
+            funding_interval_hours = 8
             if instrument_resp['retCode'] == 0:
                 funding_interval_mins = int(instrument_resp['result']['list'][0].get('fundingInterval', 480))
                 funding_interval_hours = funding_interval_mins / 60
@@ -264,10 +263,10 @@ class SniperBot:
             remaining_mins_only = int(remaining_mins % 60)
             countdown_str = f"{remaining_hours}h {remaining_mins_only}m"
             
-            if signal_type == "LONG" and funding_rate > 0.0005: # 0.05%
+            if signal_type == "LONG" and funding_rate > 0.0005: 
                 return False, f"Funding too high for Long ({funding_rate:.4f})"
             
-            if signal_type == "SHORT" and funding_rate < -0.0005: # -0.05%
+            if signal_type == "SHORT" and funding_rate < -0.0005: 
                 return False, f"Funding too low for Short ({funding_rate:.4f})"
             
             # 3. Long/Short Ratio
@@ -325,10 +324,7 @@ class SniperBot:
             logger.error(f"Failed to send Telegram alert: {e}")
 
     async def send_startup_message(self):
-        """
-        Sends a message to Telegram when the bot starts.
-        """
-        message = "🤖 SNIPER BOT ACTIVATED 🤖\n\nScanning the market..."
+        message = "🤖 SNIPER BOT V2 (FIXED) ACTIVATED 🤖\n\nScanning the market..."
         try:
             await self.bot.send_message(chat_id=config.TELEGRAM_CHAT_ID, text=message)
             logger.info("Startup message sent to Telegram.")
@@ -341,7 +337,7 @@ class SniperBot:
         """
         # Step 1: Regime
         regime = self.get_market_regime(symbol)
-        if not regime or regime == "NEUTRAL":
+        if not regime:
             return
 
         # Step 2: Strategy (15m)
@@ -350,87 +346,61 @@ class SniperBot:
             return
             
         df_15m = self.calculate_indicators(df_15m)
-        curr = df_15m.iloc[-1] # Current candle (forming) or last closed? 
-        # Usually signals are taken on CLOSE of the candle. 
-        # If we run this every minute, we should check if the *last closed* candle triggered the signal
-        # OR if the current price meets conditions.
-        # "Check for new candle closures" implies we look at the just-closed candle.
-        candle = df_15m.iloc[-2] 
+        candle = df_15m.iloc[-2] # Last closed candle
         
         signal = None
         reason = ""
         
         # MODULE A: TREND
         if regime == "TREND":
-            # Long: Close > EMA(50) AND SAR < Price AND Vol > Vol_MA
-            # Short: Close < EMA(50) AND SAR > Price AND Vol > Vol_MA
-            
-            # SAR check: 
-            # If SAR column exists. pandas_ta SAR is often one column with values.
-            # If SAR < Low (or Close), it's bullish. If SAR > High (or Close), it's bearish.
-            # Let's assume SAR value comparison to Close for simplicity or Low/High if strict.
-            # User said "Parabolic SAR is below price".
-            
             sar_val = candle.get('SAR')
             ema_50 = candle.get('EMA_50')
             vol = candle.get('volume')
             vol_ma = candle.get('VOL_MA_20')
             close = candle['close']
             
+            # FIX: Volume must be 1.5x average for confirmation
             if sar_val and ema_50 and vol and vol_ma:
-                if close > ema_50 and sar_val < close and vol > vol_ma:
+                if close > ema_50 and sar_val < close and vol > (vol_ma * 1.5):
                     signal = "LONG"
-                    reason = "Trend: Price > EMA50 + SAR Bullish + Vol Spike"
-                elif close < ema_50 and sar_val > close and vol > vol_ma:
+                    reason = "Trend: Price > EMA50 + SAR Bullish + Strong Vol"
+                elif close < ema_50 and sar_val > close and vol > (vol_ma * 1.5):
                     signal = "SHORT"
-                    reason = "Trend: Price < EMA50 + SAR Bearish + Vol Spike"
+                    reason = "Trend: Price < EMA50 + SAR Bearish + Strong Vol"
 
         # MODULE B: RANGE
         elif regime == "RANGE":
-            # Long: RSI < 30 AND MFI < 20
-            # Short: RSI > 70 AND MFI > 80
             rsi = candle.get('RSI_14')
             mfi = candle.get('MFI_14')
             
+            # FIX: Relaxed MFI thresholds (20->35, 80->65)
             if rsi and mfi:
-                if rsi < 30 and mfi < 20:
+                if rsi < 30 and mfi < 35:
                     signal = "LONG"
-                    reason = "Range: Oversold (RSI < 30 & MFI < 20)"
-                elif rsi > 70 and mfi > 80:
+                    reason = "Range: Oversold (RSI < 30 & MFI < 35)"
+                elif rsi > 70 and mfi > 65:
                     signal = "SHORT"
-                    reason = "Range: Overbought (RSI > 70 & MFI > 80)"
+                    reason = "Range: Overbought (RSI > 70 & MFI > 65)"
 
-        # BONUS: TD Sequential
-        # User: Green 9 for Buy, Red 9 for Sell.
-        # My implementation: TD_UP counts consecutive closes > close[4]. (Green setup usually)
-        # TD_DOWN counts consecutive closes < close[4]. (Red setup usually)
-        # If user wants "Green 9 for Buy", they might mean "If we have a Green 9, Buy".
-        # But standard is Red 9 = Buy. 
-        # I will stick to the user's text literally: "Green 9 for Buy".
-        # So if TD_UP == 9 -> Buy.
-        # If TD_DOWN == 9 -> Sell.
-        
+        # BONUS: TD Sequential (Reversal Logic)
         td_up = candle.get('TD_UP')
         td_down = candle.get('TD_DOWN')
         
-        if td_up == 9:
-            # User requested Green 9 for Buy
-            # If we already have a signal, maybe this confirms it? Or is it a standalone?
-            # "Implement a basic TD Sequential logic... if possible"
-            # Let's treat it as an additional signal or confirmation.
-            # For now, let's make it a standalone trigger if no other signal, or enhance reason.
-            if not signal:
-                signal = "LONG"
-                reason = "TD Sequential: Green 9 (User Rule)"
-            else:
-                reason += " + TD Green 9"
-                
-        if td_down == 9:
-            # User requested Red 9 for Sell
+        # FIX: Green 9 = Sell Reversal, Red 9 = Buy Reversal
+        if td_up >= 9:
+            # Green 9 suggests uptrend exhaustion -> SHORT
             if not signal:
                 signal = "SHORT"
-                reason = "TD Sequential: Red 9 (User Rule)"
-            else:
+                reason = "TD Sequential: Green 9 (Reversal)"
+            elif signal == "SHORT":
+                reason += " + TD Green 9"
+                
+        if td_down >= 9:
+            # Red 9 suggests downtrend exhaustion -> LONG
+            if not signal:
+                signal = "LONG"
+                reason = "TD Sequential: Red 9 (Reversal)"
+            elif signal == "LONG":
                 reason += " + TD Red 9"
 
         if signal:
@@ -457,7 +427,6 @@ class SniperBot:
                     symbol, regime, signal, candle['close'], stop_loss, gatekeeper_data, reason
                 )
                 
-                # Update last alert time
                 self.last_alert_times[symbol] = time.time()
             else:
                 logger.info(f"Signal for {symbol} rejected by Gatekeeper: {gatekeeper_data}")
@@ -469,38 +438,25 @@ class SniperBot:
             
         for symbol in self.active_symbols:
             await self.analyze_symbol(symbol)
-            # Small delay to avoid hitting rate limits too hard in the loop
             await asyncio.sleep(0.1) 
         logger.info("Cycle completed.")
 
 def job():
-    # This is a synchronous wrapper for the schedule library if needed, 
-    # but since we are using asyncio, we might just run a loop in main.
     pass
 
 async def main():
     bot = SniperBot()
-    
-    # Send startup message
     await bot.send_startup_message()
-    
-    # Initial fetch
     bot.fetch_top_symbols()
-    
-    # Schedule symbol refresh every hour
     last_refresh = time.time()
     
     while True:
         current_time = time.time()
-        
-        # Refresh symbols every hour
         if current_time - last_refresh > 3600:
             bot.fetch_top_symbols()
             last_refresh = current_time
             
         await bot.run_cycle()
-        
-        # Wait for next minute
         await asyncio.sleep(config.CHECK_INTERVAL)
 
 if __name__ == "__main__":
@@ -511,12 +467,8 @@ if __name__ == "__main__":
     except Exception as e:
         logger.error(f"Fatal error: {e}")
         try:
-            # Create a temporary bot instance to send the message if the main one isn't accessible
-            # But we can't easily access the 'bot' variable from main() scope here.
-            # So we create a new telegram bot instance just for this notification.
             temp_bot = telegram.Bot(token=config.TELEGRAM_BOT_TOKEN)
             error_message = f"⚠️ BOT CRASHED!\n\nError: {str(e)}\n\nTraceback:\n{traceback.format_exc()}"
-            # Since we are outside asyncio loop, we need to run this async
             asyncio.run(temp_bot.send_message(chat_id=config.TELEGRAM_CHAT_ID, text=error_message))
         except Exception as send_error:
             logger.error(f"Failed to send crash notification: {send_error}")
